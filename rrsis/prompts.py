@@ -5,6 +5,9 @@ import re
 import numpy as np
 from PIL import Image
 
+from .language import canonicalize
+from .language import reflect as query
+
 RRS_CATEGORIES = (
     "windmill",
     "ground track field",
@@ -70,37 +73,52 @@ ALIASES = {
     "tennis field": "tennis court",
     "overpass bridge": "overpass",
     "runway": "airport runway",
-    "chimneys": "chimney",
     "port": "harbor",
     "parking lot": "parking area",
 }
 
-RRS_PATTERN = re.compile(r"\b(" + "|".join(RRS_CATEGORIES) + r")\b")
+
+def category_pattern(names):
+    """Match the longest supported category, with an optional plural ending."""
+    terms = sorted(names, key=len, reverse=True)
+    return re.compile(r"\b(" + "|".join(map(re.escape, terms)) + r")(?:s|es)?\b", re.IGNORECASE)
 
 
-def parse(text):
-    keys = RRS_PATTERN.findall(text.lower())
+RRS_NAMES = {name: name for name in RRS_CATEGORIES}
+RRS_NAMES.update({alias: name for alias, name in ALIASES.items() if name in RRS_CATEGORIES})
+RRS_PATTERN = category_pattern(RRS_NAMES)
+
+
+def _categories(expr, names, pattern):
+    text = canonicalize(expr, pattern).lower().replace("-", " ")
+    text = pattern.sub(lambda m: names[m[1].lower()], text)
+    return text, [m[1] for m in pattern.finditer(text)]
+
+
+def normalize_rrs(text):
+    """Return subject-first text and ordered singular RRSIS-D classes."""
+    normalized, keys = _categories(text, RRS_NAMES, RRS_PATTERN)
     if not keys:
         raise ValueError(
             "Include a supported RRSIS-D category in the expression, e.g. 'ship' or 'vehicle'."
         )
-    return keys
+    return normalized, keys
+
+
+def parse(text):
+    return normalize_rrs(text)[1]
 
 
 def ris_vocabulary(base):
     """Preserve detector class order while normalizing aliases in the text."""
     vocab = list(base) + list(RIS_EXTRA)
     names = {**{s: s for s in vocab}, **ALIASES}
-    pattern = re.compile(
-        r"\b(" + "|".join(map(re.escape, sorted(names, key=len, reverse=True))) + r")(?:s|es)?\b",
-        re.IGNORECASE,
-    )
-    return list(dict.fromkeys(vocab + list(ALIASES.values()))), names, pattern
+    return list(dict.fromkeys(vocab + list(ALIASES.values()))), names, category_pattern(names)
 
 
 def normalize(expr, names, pat):
-    text = pat.sub(lambda m: names[m[1].lower()], expr.lower().replace("-", " "))
-    keys = [m[1] for m in pat.finditer(text)][:2]
+    text, keys = _categories(expr, names, pat)
+    keys = keys[:2]
     if not keys:
         head = re.split(
             r"\b(?:in|is|on|at|located|near|with|which|that|positioned|situated|can|by|of|from|to)\b",
@@ -189,72 +207,6 @@ def dedup(items, candidate):
         if intersection > 0.82 * union:
             return False
     return True
-
-
-def _pairs(first, second, suffixes=("",)):
-    return {a + s: b + s for a, b in ((first, second), (second, first)) for s in suffixes}
-
-
-_MOTION = ("", "ward", "wards")
-_COMPASS = _MOTION + ("ern", "ernmost", "most", "erly")
-_HORIZONTAL = _pairs("left", "right", _MOTION + ("most", "hand", "side"))
-_VERTICAL = {
-    **_pairs("up", "down", _MOTION),
-    **_pairs("top", "bottom", ("", "most", "left", "right")),
-    **_pairs("upper", "lower", ("", "most", "left", "right")),
-    **_pairs("above", "below"),
-    **_pairs("highest", "lowest"),
-    "higher": "lower",
-}
-for _prefix in ("", "north", "south"):
-    _HORIZONTAL.update(_pairs(_prefix + "east", _prefix + "west", _COMPASS))
-for _suffix in ("", "east", "west"):
-    _VERTICAL.update(_pairs("north" + _suffix, "south" + _suffix, _COMPASS))
-for _prefix in ("top", "bottom", "upper", "lower", "middle"):
-    _HORIZONTAL.update(_pairs(_prefix + "left", _prefix + "right"))
-
-
-def query(text, view):
-    """Reflect spatial words for the original, mirrored, flipped or rotated image."""
-    if view not in ("O", "H", "V", "R"):
-        raise ValueError(f"Unknown view {view!r}")
-
-    def rewrite(match):
-        word = match[0].lower()
-        before, after = text[: match.start()].lower(), text[match.end() :].lower()
-        out = word
-        if view in ("H", "R"):
-            # In "located right above", right means directly.
-            adverb = (
-                word == "right"
-                and re.match(r"\s+(above|below|near|next|beside|under|behind|between)\b", after)
-                and re.search(
-                    r"(?:^|,|\b(?:located|situated|positioned|parked|is|lies))\s*$",
-                    before,
-                )
-            )
-            if not adverb:
-                out = _HORIZONTAL.get(out, out)
-        if view in ("V", "R"):
-            out = _VERTICAL.get(out, out)
-            if word == "lower" and re.match(r"\s+(than|down)\b", after):
-                out = "higher"
-            if word in ("higher", "lower", "highest", "lowest") and re.match(
-                r"\s+(contrast|brightness|intensity|resolution|density)\b", after
-            ):
-                out = word
-            if (
-                word == "top"
-                and re.search(
-                    r"\b(bright|white|red|blue|green|dark|black|gray|grey|flat|round|shiny)\s+$",
-                    before,
-                )
-                and re.match(r"\s*(?:$|[.,;])", after)
-            ):
-                out = word
-        return match[0] if out == word else out
-
-    return re.sub(r"\b[a-z]+\b", rewrite, text, flags=re.IGNORECASE)
 
 
 def question(text):

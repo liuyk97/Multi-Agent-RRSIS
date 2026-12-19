@@ -8,15 +8,23 @@ from PIL import Image
 
 from .foreground import predict_foreground
 from .instances import instances
-from .prompts import dedup, locate, normalize, parse, queries, ris_vocabulary
+from .prompts import dedup, locate, normalize, normalize_rrs, queries, ris_vocabulary
 
 
 class Segmenter:
     """Load once per profile and reuse for successive image-expression pairs."""
 
-    def __init__(self, profile, weights="weights", itc_root="third_party/ITC-OVAD"):
+    def __init__(self, profile, weights="weights", itc_root="third_party/ITC-OVAD", variant="full"):
         if profile not in ("rrsisd", "risbench", "refsegrs"):
             raise ValueError(f"Unknown profile {profile!r}")
+        allowed = (
+            ("full",)
+            if profile == "refsegrs"
+            else ("full", "fixed", "initial", "dual", "exhaustive")
+        )
+        if variant not in allowed:
+            raise ValueError(f"Unsupported variant {variant!r} for {profile}")
+        self.variant = variant
         self.profile = profile
         weights = Path(weights).expanduser().resolve()
         if not weights.is_dir():
@@ -35,7 +43,7 @@ class Segmenter:
         else:
             self.detector = Detector(weights, Path(itc_root).expanduser())
             self.decoder = BoxDecoder(weights)
-            self.grounder = Grounder(weights)
+            self.grounder = None if variant == "fixed" else Grounder(weights)
             self.vocab = self.detector.names.copy()
             if profile == "risbench":
                 self.vocab, self.names, self.pattern = ris_vocabulary(self.vocab)
@@ -52,9 +60,9 @@ class Segmenter:
             mask = np.asarray(Image.fromarray(mask).resize((480, 480), Image.Resampling.NEAREST))
         return mask, [int(i) for i in indices]
 
-    def _instances(self, image, raw):
+    def _candidates(self, image, raw):
         if self.profile == "rrsisd":
-            text, keys = raw, parse(raw)
+            text, keys = normalize_rrs(raw)
         else:
             text, keys = normalize(raw, self.names, self.pattern)
         primary = keys[0]
@@ -64,7 +72,7 @@ class Segmenter:
         detections = det.detect(image, keys)
         items = [x for j, x in enumerate(detections[primary]) if j < 3 or x["s"] > 0.04][:16]
         if not items:
-            return (), np.zeros((image.height, image.width), dtype=bool)
+            return None
 
         # Batch all supplementary terms in one additional detector pass.
         if len(terms) > 1:
@@ -75,7 +83,7 @@ class Segmenter:
                     if candidate["s"] > 0.03 and dedup(items, candidate):
                         items.append(dict(candidate, query=index))
 
-        scene = {
+        return {
             "expr": text,
             "original": raw,
             "size": image.size,
@@ -84,6 +92,14 @@ class Segmenter:
             "refs": detections[keys[1]] if len(keys) > 1 else [],
             "banks": self.decoder.propose(image, items),
         }
+
+    def _instances(self, image, raw):
+        scene = self._candidates(image, raw)
+        if scene is None:
+            return (), np.zeros((image.height, image.width), dtype=bool)
         return instances(
-            scene, image, lambda phrase, views: locate(self.grounder, image, phrase, views)
+            scene,
+            image,
+            lambda phrase, views: locate(self.grounder, image, phrase, views),
+            self.variant,
         )

@@ -6,6 +6,9 @@ import cv2
 import numpy as np
 from PIL import ImageColor
 
+from .grouping import choose_group
+from .language import direction as _direction
+
 TAU = 5.0
 COLORS = [
     "red",
@@ -33,34 +36,30 @@ ENCLOSED = {
 }
 
 
-def _direction(text):
-    horizontal = int("right" in text) - int("left" in text)
-    down = any(w in text for w in ("lower", "bottom", "below"))
-    up = any(w in text for w in ("top", "upper", "above"))
-    return np.array([horizontal, int(down) - int(up)], float)
+def _split_category(text, key, *, last=False):
+    matches = list(re.finditer(r"(?<!\w)" + re.escape(key) + r"(?!\w)", text))
+    if not matches:
+        return None
+    match = matches[-1 if last else 0]
+    return text[: match.start()], text[match.end() :]
 
 
 def _parse(scene):
-    text = (
-        scene["expr"]
-        .lower()
-        .replace("-", " ")
-        .replace("centre", "middle")
-        .replace("center", "middle")
-    )
+    text = re.sub(r"\b(?:centre|center)\b", "middle", scene["expr"].lower().replace("-", " "))
     keys = scene["keys"]
+    ref = _split_category(text, keys[1], last=True) if len(keys) > 1 else None
     prefix = text.split(",")[0]
     anchor = (
         len(keys) > 1
         and scene["refs"]
-        and keys[1] in text
+        and ref is not None
         and not re.search(
             r"\b(among|image|picture|frame|visible|photo|corner|other|all|group|row|cluster)\b",
-            text.rsplit(keys[1], 1)[0],
+            ref[0],
         )
         and not ("," in text and _direction(prefix).any())
     )
-    if not anchor and (_direction(prefix).any() or "middle" in prefix):
+    if not anchor and (_direction(prefix).any() or re.search(r"\bmiddle\b", prefix)):
         text = prefix
     return text, bool(anchor)
 
@@ -74,15 +73,22 @@ def _location(text, boxes):
     offset = _center(boxes) - 0.5
     d = _direction(text)
     if not d.any():
-        score = -np.linalg.norm(offset, axis=1) if "middle" in text else np.zeros(len(boxes))
+        score = (
+            -np.linalg.norm(offset, axis=1)
+            if re.search(r"\bmiddle\b", text)
+            else np.zeros(len(boxes))
+        )
         return np.stack([score] * 3)
     projection = offset @ d / np.linalg.norm(d)
     delta = offset - d / 3
     region = -np.linalg.norm(delta, axis=1)
     axis = -np.linalg.norm(delta * abs(d), axis=1)
-    if "middle" in text or "corner" in text:
+    if re.search(r"\b(?:middle|corner)\b", text):
         axis = region
-    if re.search(r"most|extreme|farthest|furthest|far (left|right)", text):
+    if re.search(
+        r"\b(?:most|extreme|farthest|furthest|far (?:left|right)|(?:left|right|top|bottom|upper|lower|north(?:ern)?|south(?:ern)?|east(?:ern)?|west(?:ern)?)most)\b",
+        text,
+    ):
         region = projection
     return np.stack([projection, region, axis])
 
@@ -148,23 +154,10 @@ def _size_sign(head):
     return int(larger) - int(smaller)
 
 
-def _group(text):
-    text = text.strip().lower()
-    singular = re.search(
-        r"^(the |an? |this |one |which )|\b(left|right|bottom|top|upper|lower|middle|center|"
-        r"closest|located|positioned|single|most|corner|image|photo|picture|nearest|largest|smallest)\b",
-        text,
-    )
-    plural = re.match(r"(all|both|several|many|two|three)\b", text)
-    surface = re.match(
-        r"((?:un)?paved road|road|impervious surface|bikeway|sidewalk|low vegetation|tree)\b",
-        text,
-    )
-    return not surface and (not singular or bool(plural))
-
-
-def select(scene, image, locate):
+def select(scene, image, locate, variant="full"):
     """Select detections. locate(text, views) returns two aligned unit xyxy boxes or None."""
+    if variant not in ("full", "initial", "fixed", "dual", "exhaustive"):
+        raise ValueError(f"Unknown instance variant {variant!r}")
     text, anchor = _parse(scene)
     raw, keys, items = scene["original"], scene["keys"], scene["items"]
     scale = np.tile(scene["size"], 2)
@@ -175,11 +168,18 @@ def select(scene, image, locate):
     prior = logp + alt * np.log(max(1 - confidence[~alt].max(), np.finfo(float).tiny))
 
     # Keep the landmark observations fixed throughout the target comparisons.
-    target = locate(raw, "OH")
+    target = None if variant == "fixed" else locate(raw, "OH")
+    if variant == "initial":
+        scores = prior.copy() if anchor else prior + TAU * _location(text, boxes).mean(axis=0)
+        if target is not None:
+            scores += TAU / 3 * _support(boxes, target).mean(axis=0)
+        return choose_group(raw, keys[0], int(scores.argmax()), boxes, confidence, scores)
     landmark = None
+    refs = None
     if anchor:
-        before, after = text.rsplit(keys[1], 1)
-        landmark = locate("the " + keys[1] + after, "OH")
+        before, after = _split_category(text, keys[1], last=True)
+        if variant != "fixed":
+            landmark = locate("the " + keys[1] + after, "OH")
         refs = np.array([item["box"] for item in scene["refs"]]) / scale
         ref_logp = np.log(np.maximum([item["s"] for item in scene["refs"]], np.finfo(float).tiny))
         fixed, observed, separation = _relations(
@@ -189,9 +189,10 @@ def select(scene, image, locate):
         fixed = observed = TAU * _location(text, boxes).mean(axis=0)
         separation = 0.0
 
-    head = scene["expr"].lower().replace("-", " ").split(keys[0])[0]
+    full = scene["expr"].lower().replace("-", " ")
+    head = (_split_category(full, keys[0]) or (full, ""))[0]
     appearance = _color(head, items, image)
-    sign = _size_sign(text.split(keys[0])[0])
+    sign = _size_sign((_split_category(text, keys[0]) or (text, ""))[0])
     area = (boxes[:, 2:] - boxes[:, :2]).prod(axis=1)
     delta = area[:, None] - area
     # A size modifier outside the leading location clause contributes the
@@ -199,7 +200,7 @@ def select(scene, image, locate):
     outside = _size_sign(head) - sign
     if outside:
         appearance += outside * (np.sign(delta) @ (confidence / confidence.sum()))
-    position = _direction(text).any() or "middle" in text
+    position = _direction(text).any() or bool(re.search(r"\bmiddle\b", text))
     eligible = landmark is not None if anchor else (position or sign != 0)
     if (
         not anchor
@@ -209,44 +210,39 @@ def select(scene, image, locate):
         sign = 0
     comparison = sign * delta / np.maximum(area[:, None] + area, np.finfo(float).eps)
 
-    def leader(spatial, support):
+    def rank(spatial, support):
         weights = logp + support
         weights = np.exp(weights - weights.max())
         score = prior + spatial + support + appearance + comparison @ (weights / weights.sum())
-        return int(score.argmax())
+        return score
 
-    best = leader(fixed, 0.0)
+    scores = rank(fixed, 0.0)
     if target is not None:
         views = _support(boxes, target)
-        dual = leader(observed, TAU / 3 * views.mean(axis=0) + separation)
-        if eligible:
+        dual = rank(observed, TAU / 3 * views.mean(axis=0) + separation)
+        if eligible and variant in ("full", "exhaustive"):
             leaders = {
-                best,
-                dual,
-                *(leader(observed, TAU / 3 * v + separation) for v in views),
+                scores.argmax(),
+                dual.argmax(),
+                *(rank(observed, TAU / 3 * v + separation).argmax() for v in views),
             }
-            if len(leaders) > 1:
+            if variant == "exhaustive" or len(leaders) > 1:
                 extra = locate(raw, "VR")
                 if extra is not None:
                     views = np.vstack((views, _support(boxes, extra)))
-                    dual = leader(observed, TAU / 3 * views.max(axis=0) + separation)
-        best = dual
-
-    ids = [best]
-    if _group(raw):
-        threshold = max(0.25, 0.55 * (confidence[best] + 1e-6))
-        ids.extend(i for i, p in enumerate(confidence) if i != best and p + 1e-6 >= threshold)
-    return tuple(ids)
+                    dual = rank(observed, TAU / 3 * views.max(axis=0) + separation)
+        scores = dual
+    return choose_group(raw, keys[0], int(scores.argmax()), boxes, confidence, scores, refs=refs)
 
 
-def instances(scene, image, locate):
+def instances(scene, image, locate, variant="full"):
     """Fuse original, contracted and expanded masks for each selected instance."""
-    ids = select(scene, image, locate)
+    ids = select(scene, image, locate, variant)
     result = np.zeros((image.height, image.width), np.uint8)
     for index in ids:
         mask = scene["banks"][index].sum(axis=0) >= 2
         if scene["keys"][0] in ENCLOSED:
-            padded = np.pad(mask.astype(np.uint8), 1)
+            padded = np.ascontiguousarray(np.pad(mask.astype(np.uint8), 1))
             cv2.floodFill(padded, None, (0, 0), 2)
             mask = padded[1:-1, 1:-1] != 2
         result |= mask

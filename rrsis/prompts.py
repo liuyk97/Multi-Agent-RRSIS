@@ -1,7 +1,9 @@
-"""Category names, referring expressions and spatial checks."""
+"""Detection vocabulary, dense target prompts and view-aligned visual grounding."""
 
 import re
+
 import numpy as np
+from PIL import Image
 
 RRS_CATEGORIES = (
     "windmill",
@@ -91,7 +93,7 @@ def ris_vocabulary(base):
     names = {**{s: s for s in vocab}, **ALIASES}
     pattern = re.compile(
         r"\b(" + "|".join(map(re.escape, sorted(names, key=len, reverse=True))) + r")(?:s|es)?\b",
-        re.I,
+        re.IGNORECASE,
     )
     return list(dict.fromkeys(vocab + list(ALIASES.values()))), names, pattern
 
@@ -141,22 +143,17 @@ def prompts(expr):
         "impervious surface": ["pavement", "paved surfaces", "asphalt"],
         "tree": ["tree", "trees", "tree canopy"],
     }
-    q = names.get(lab, [lab])
-    aux = []
-    if "parking" in expr:
-        aux = ["parking lot", "parked cars"]
-    if "road" in expr and lab not in ["road", "paved road", "unpaved road", "road marking"]:
-        aux = ["road", "street"]
-    if "along with tree" in expr:
-        aux = ["trees"]
-    return list(dict.fromkeys(q + [expr] + aux))
+    return list(dict.fromkeys(names.get(lab, [lab]) + [expr]))
 
 
 def queries(text, key):
-    opts = [key]
-    if key == "vehicle" and re.search(r"\b(small|large) vehicle\b", text):
-        opts.append(re.search(r"\b(small|large) vehicle\b", text)[0])
-    alt = {
+    """Use all applicable detector terms in order, including vehicle size."""
+    terms = [key]
+    if key == "vehicle":
+        size = re.search(r"\b(small|large) vehicle\b", text.lower())
+        if size:
+            terms.append(size[0])
+    synonym = {
         "airplane": "plane",
         "baseball field": "baseball diamond",
         "ship": "boat",
@@ -174,65 +171,126 @@ def queries(text, key):
         "golf field": "golf course",
         "roundabout": "traffic circle",
     }.get(key)
-    if alt:
-        opts.append(alt)
-    return list(dict.fromkeys(opts))
+    if synonym:
+        terms.append(synonym)
+    return terms
 
 
-def dedup(items, x):
-    b = np.array(x["box"])
-    for a in items:
-        c = np.array(a["box"])
-        inter = np.maximum(0, np.minimum(b[2:], c[2:]) - np.maximum(b[:2], c[:2])).prod()
-        if inter > 0.82 * (np.prod(b[2:] - b[:2]) + np.prod(c[2:] - c[:2]) - inter):
+def dedup(items, candidate):
+    """Keep a supplementary detection if all pairwise IoUs are at most 0.82."""
+    box = np.asarray(candidate["box"])
+    area = np.prod(box[2:] - box[:2])
+    for item in items:
+        other = np.asarray(item["box"])
+        lo = np.maximum(box[:2], other[:2])
+        hi = np.minimum(box[2:], other[2:])
+        intersection = np.maximum(0, hi - lo).prod()
+        union = area + np.prod(other[2:] - other[:2]) - intersection
+        if intersection > 0.82 * union:
             return False
     return True
 
 
-def slot(question, choices, rule):
-    assert rule in choices and "off" in choices and 2 <= len(choices) <= 5
-    return dict(q=question, choices=choices, rule=rule)
+def _pairs(first, second, suffixes=("",)):
+    return {a + s: b + s for a, b in ((first, second), (second, first)) for s in suffixes}
 
 
-def box(z):
-    text = z["original"]
-    t = text.lower().replace("-", " ")
-    target = z["keys"][0]
+_MOTION = ("", "ward", "wards")
+_COMPASS = _MOTION + ("ern", "ernmost", "most", "erly")
+_HORIZONTAL = _pairs("left", "right", _MOTION + ("most", "hand", "side"))
+_VERTICAL = {
+    **_pairs("up", "down", _MOTION),
+    **_pairs("top", "bottom", ("", "most", "left", "right")),
+    **_pairs("upper", "lower", ("", "most", "left", "right")),
+    **_pairs("above", "below"),
+    **_pairs("highest", "lowest"),
+    "higher": "lower",
+}
+for _prefix in ("", "north", "south"):
+    _HORIZONTAL.update(_pairs(_prefix + "east", _prefix + "west", _COMPASS))
+for _suffix in ("", "east", "west"):
+    _VERTICAL.update(_pairs("north" + _suffix, "south" + _suffix, _COMPASS))
+for _prefix in ("top", "bottom", "upper", "lower", "middle"):
+    _HORIZONTAL.update(_pairs(_prefix + "left", _prefix + "right"))
 
-    def words(s):
-        return re.search(r"\b(?:" + s + r")\b", t)
 
-    s = {}
-    axes = []
-    for d, pattern in [
-        ("left", "left|western"),
-        ("right", "right|eastern"),
-        ("top", "top|upper|northern"),
-        ("bottom", "bottom|lower|southern"),
-    ]:
-        if words("(?:" + pattern + ")(?:most)?"):
-            axes.append(d)
-    cut = words(
-        "crop(?:ped)?|cut off|partially|partial|partly|truncated|clipped|extends beyond|only part|incomplete"
+def query(text, view):
+    """Reflect spatial words for the original, mirrored, flipped or rotated image."""
+    if view not in ("O", "H", "V", "R"):
+        raise ValueError(f"Unknown view {view!r}")
+
+    def rewrite(match):
+        word = match[0].lower()
+        before, after = text[: match.start()].lower(), text[match.end() :].lower()
+        out = word
+        if view in ("H", "R"):
+            # In "located right above", right means directly.
+            adverb = (
+                word == "right"
+                and re.match(r"\s+(above|below|near|next|beside|under|behind|between)\b", after)
+                and re.search(
+                    r"(?:^|,|\b(?:located|situated|positioned|parked|is|lies))\s*$",
+                    before,
+                )
+            )
+            if not adverb:
+                out = _HORIZONTAL.get(out, out)
+        if view in ("V", "R"):
+            out = _VERTICAL.get(out, out)
+            if word == "lower" and re.match(r"\s+(than|down)\b", after):
+                out = "higher"
+            if word in ("higher", "lower", "highest", "lowest") and re.match(
+                r"\s+(contrast|brightness|intensity|resolution|density)\b", after
+            ):
+                out = word
+            if (
+                word == "top"
+                and re.search(
+                    r"\b(bright|white|red|blue|green|dark|black|gray|grey|flat|round|shiny)\s+$",
+                    before,
+                )
+                and re.match(r"\s*(?:$|[.,;])", after)
+            ):
+                out = word
+        return match[0] if out == word else out
+
+    return re.sub(r"\b[a-z]+\b", rewrite, text, flags=re.IGNORECASE)
+
+
+def question(text):
+    text = text.strip().rstrip(".")
+    return (
+        f"Please provide the bounding box coordinate of the region this sentence describes: {text}."
+        " Use normalized coordinates from 0 to 1000."
     )
-    term = words(
-        "edge|border|boundary|corner|extreme|most|leftmost|rightmost|topmost|bottommost|furthest|farthest"
-    )
-    if cut or (axes and term):
-        rule = (
-            "cut"
-            if cut
-            else "off"
-            if words("corner of (?:a |the )?(?:road|street|building|parking|field)")
-            else "band"
-        )
-        s["frame"] = slot(
-            "Does the text require checking where the target silhouette reaches the image border?",
-            dict(
-                cut="yes, the object is cut off by the picture frame",
-                band="yes, the object itself is at a specified image edge or corner",
-                off="no, just a general position or a different object",
-            ),
-            rule,
-        )
-    return dict(t=text, target=target, slots=s, axes=axes)
+
+
+def _aligned_box(reply, view):
+    coords = re.search(r"([0-9]+)\s*,\s*([0-9]+)\s*,\s*([0-9]+)\s*,\s*([0-9]+)", reply)
+    if not coords:
+        return None
+    left, top, right, bottom = map(int, coords.groups())
+    if not (0 <= left < right <= 1000 and 0 <= top < bottom <= 1000):
+        return None
+    if view in ("H", "R"):
+        left, right = 1000 - right, 1000 - left
+    if view in ("V", "R"):
+        top, bottom = 1000 - bottom, 1000 - top
+    return [left, top, right, bottom]
+
+
+def locate(model, image, text, views="OH"):
+    """Return boxes on the original unit square, or None for an incomplete pair."""
+    expressions = [query(text, view) for view in views]
+    resized = image.resize((448, 448), Image.Resampling.BICUBIC)
+    images = []
+    for view in views:
+        patch = resized
+        if view in ("V", "R"):
+            patch = patch.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+        if view in ("H", "R"):
+            patch = patch.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+        images.append(patch)
+    replies = model.generate(images, expressions)
+    boxes = [_aligned_box(reply, v) for reply, v in zip(replies, views, strict=True)]
+    return None if None in boxes else np.asarray(boxes) / 1000.0

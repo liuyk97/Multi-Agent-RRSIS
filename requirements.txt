@@ -1,4 +1,4 @@
-# Linux x86_64, CPython 3.12. Tested with PyTorch 2.6.0 and CUDA 12.4.
+# Linux x86_64, CPython 3.12. PyTorch 2.6.0 with CUDA 12.4.
 torch==2.6.0
 torchvision==0.21.0
 transformers==5.24.1

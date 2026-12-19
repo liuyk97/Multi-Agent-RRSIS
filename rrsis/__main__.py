@@ -7,7 +7,9 @@ from pathlib import Path
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Segment the objects described by an English expression."
+        description="Segment the objects described by an English expression.",
+        epilog="Prepare weights with python -m rrsis.prepare instances (rrsisd, risbench) "
+        "or python -m rrsis.prepare foreground (refsegrs).",
     )
     parser.add_argument(
         "--profile",
@@ -30,6 +32,7 @@ def main():
     if a.output.suffix.lower() != ".png" or a.output.exists():
         parser.error("--output must be a new .png file")
     from PIL import Image
+
     from .pipeline import Segmenter
 
     try:
